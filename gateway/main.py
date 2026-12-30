@@ -1,6 +1,9 @@
+import asyncio
 import os
 import json
+import random
 import time
+import openai
 from typing import Literal
 
 from dotenv import load_dotenv
@@ -13,7 +16,7 @@ load_dotenv()
 app = FastAPI(title="LLM Gateway")
 
 default_models = {
-    "gemini": os.environ.get("GEMINI_MODEL", "gemini-1.5-turbo"),
+    "gemini": os.environ.get("GEMINI_MODEL"),
     "ollama": os.getenv("OLLAMA_MODEL", "llama3.2:1b"),
     "fake": os.getenv("FAKE_MODEL", "fake-model")
 }
@@ -35,7 +38,7 @@ providers = {
         base_url="http://localhost:9000/v1",
         api_key="fake",
         max_retries=0,
-        timeout=60,
+        timeout=5,
     )   
 }
 
@@ -54,7 +57,7 @@ async def stream_response_generator(stream, start_time):
     first = True
     try:
         async for chunk in stream:
-            if chunk.choices[0]:
+            if chunk.choices:
                 delta = chunk.choices[0].delta.content
                 if delta:
                     if first:
@@ -62,11 +65,29 @@ async def stream_response_generator(stream, start_time):
                         print(f"Time taken: {time.perf_counter() - start_time}s")
                     sse_frame = json.dumps({"delta":delta}) # Generating SSE response
                     yield f"data: {sse_frame}\n\n" # Actual response sent back to caller
+        yield "data: [DONE]\n\n"
     except Exception as e:
         error_frame = json.dumps({"error": str(e)})
         yield f"data: {error_frame}\n\n"
     finally:
-        stream.close()
+        await stream.close()
+
+RETRYABLE = (
+    openai.RateLimitError,         # 429
+    openai.InternalServerError,    # 5xx
+    openai.APIConnectionError,     # network errors and timeouts
+)
+
+async def call_with_retry(fn, max_tries: int = 3, base_delay: float = 1.0):
+    for attempt in range(max_tries):
+        try:
+            return await fn()
+        except RETRYABLE as e:
+            if attempt == max_tries - 1:
+                raise
+            delay = base_delay * (2 ** attempt) + random.uniform(0, 0.5)  # Exponential backoff + jitter
+            print(f"Retrying after {delay} seconds due to error: {e}")
+            await asyncio.sleep(delay)
 
 @app.post("/v1/chat")
 async def chat(req: ChatRequest):
@@ -76,10 +97,12 @@ async def chat(req: ChatRequest):
     if req.stream:
         # Streaming response
         start = time.perf_counter()
-        response_stream = await provider.chat.completions.create(
-            model=model,
-            messages=[m.model_dump() for m in req.messages],
-            stream=True
+        response_stream = await call_with_retry(
+            lambda: provider.chat.completions.create(
+                model=model,
+                messages=[m.model_dump() for m in req.messages],
+                stream=True
+            )
         )
         return StreamingResponse(
             content=stream_response_generator(response_stream, start),
@@ -87,9 +110,11 @@ async def chat(req: ChatRequest):
         )
     else:
         # Non-streaming response
-        response = await provider.chat.completions.create(
-            model=model,
-            messages=[m.model_dump() for m in req.messages],
+        response = await call_with_retry(
+            lambda: provider.chat.completions.create(
+                model=model,
+                messages=[m.model_dump() for m in req.messages]
+            )
         )
         return {
             "provider": req.provider,
