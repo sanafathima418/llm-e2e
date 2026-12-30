@@ -14,7 +14,8 @@ app = FastAPI(title="LLM Gateway")
 
 default_models = {
     "gemini": os.environ.get("GEMINI_MODEL", "gemini-1.5-turbo"),
-    "ollama": os.getenv("OLLAMA_MODEL", "llama3.2:1b")
+    "ollama": os.getenv("OLLAMA_MODEL", "llama3.2:1b"),
+    "fake": os.getenv("FAKE_MODEL", "fake-model")
 }
 
 providers = {
@@ -30,6 +31,12 @@ providers = {
         max_retries=0,
         timeout=60,
     ),
+    "fake": AsyncOpenAI(
+        base_url="http://localhost:9000/v1",
+        api_key="fake",
+        max_retries=0,
+        timeout=60,
+    )   
 }
 
 class Message(BaseModel):
@@ -41,7 +48,7 @@ class ChatRequest(BaseModel):
     model: str | None = None
     stream: bool = False
     messages: list[Message] = Field(min_length=1)
-    provider: Literal["gemini", "ollama"] = "gemini"
+    provider: Literal["gemini", "ollama", "fake"] = "gemini"
 
 async def stream_response_generator(stream, start_time):
     first = True
