@@ -18,8 +18,42 @@ load_dotenv()
 app = FastAPI(title="LLM Gateway")
 
 redis_client = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
-REDIS_RATE_LIMIT = 10 # requests
-REDIS_WINDOW = 60  # seconds 
+
+# Rate limiting configuration
+# REDIS_RATE_LIMIT = 10 # requests
+# REDIS_WINDOW = 60  # seconds 
+
+# Token Bucket configuration
+REDIS_BUCKET_SIZE = 10 # most tokens a team can have at once
+REDIS_REFILL_RATE = 10/60 # tokens added per min
+
+# Lua script for token bucket rate limiting
+TOKEN_BUCKET = redis_client.register_script("""
+local size = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local time = redis.call('TIME')
+local now = tonumber(time[1]) + tonumber(time[2]) / 1000000
+
+-- read what we saved last time (a new team starts with a full bucket)
+local saved = redis.call('HMGET', KEYS[1], 'tokens', 'last_refill')
+local tokens = tonumber(saved[1]) or size
+local last_refill = tonumber(saved[2]) or now
+
+-- add the tokens that dripped in since then, up to the bucket size
+tokens = math.min(size, tokens + (now - last_refill) * rate)
+
+-- take one, or work out how long until there is one
+local wait = 0
+if tokens >= 1 then
+    tokens = tokens - 1
+else
+    wait = math.ceil((1 - tokens) / rate)
+end
+
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'last_refill', now)
+redis.call('EXPIRE', KEYS[1], math.ceil(size / rate))
+return wait
+""")
 
 default_models = {
     "gemini": os.environ["GEMINI_MODEL"],
@@ -111,14 +145,22 @@ RETRYABLE = (
     openai.APIConnectionError,     # network errors and timeouts
 )
 
-async def check_rate_limit(team: str):
-    key = f"team_rate:{team}"
-    count = await redis_client.incr(key) # redis initializes the key to 0 if it doesn't exist, then increments it
-    await redis_client.expire(key, REDIS_WINDOW, nx=True) # set the expiration time for the key only for first time it's created so every request doesnt restart timer
-    if count > REDIS_RATE_LIMIT:
-        wait = await redis_client.ttl(key)
+# RATE LIMITING FUNCTION - Issue is a team can send 10 requests at the end of one minute and 10 more as soon as the counter resets. That's 20 in a couple of seconds, double the limit.
+# async def check_rate_limit(team: str):
+#     key = f"team_rate:{team}"
+#     count = await redis_client.incr(key) # redis initializes the key to 0 if it doesn't exist, then increments it
+#     await redis_client.expire(key, REDIS_WINDOW, nx=True) # set the expiration time for the key only for first time it's created so every request doesnt restart timer
+#     if count > REDIS_RATE_LIMIT:
+#         wait = await redis_client.ttl(key)
+#         raise HTTPException(429, f"{team} is over its limit", headers={"Retry-After": str(max(wait, 1))})
+
+# TOKEN BUCKET RATE LIMITING FUNCTION - This is a better approach as it allows for a more even distribution of requests over time.
+async def check_rate_limit(team: str): 
+    # Lua script will return the number of seconds to wait if the request exceeds the limit, otherwise it returns 0 - called like a function.
+    wait = await TOKEN_BUCKET(keys=[f"bucket:{team}"], args=[REDIS_BUCKET_SIZE, REDIS_REFILL_RATE])
+    if wait > 0:
         raise HTTPException(429, f"{team} is over its limit", headers={"Retry-After": str(max(wait, 1))})
-    
+
 async def call_with_retry(fn, max_tries: int = 3, base_delay: float = 1.0):
     for attempt in range(max_tries):
         try:
