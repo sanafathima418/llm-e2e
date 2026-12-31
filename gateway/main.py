@@ -5,7 +5,9 @@ import random
 import time
 import openai
 from typing import Literal
+import redis.asyncio as redis
 
+from fastapi import HTTPException
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from openai import AsyncOpenAI
@@ -14,6 +16,10 @@ from fastapi.responses import StreamingResponse
 
 load_dotenv()
 app = FastAPI(title="LLM Gateway")
+
+redis_client = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+REDIS_RATE_LIMIT = 10 # requests
+REDIS_WINDOW = 60  # seconds 
 
 default_models = {
     "gemini": os.environ["GEMINI_MODEL"],
@@ -105,6 +111,14 @@ RETRYABLE = (
     openai.APIConnectionError,     # network errors and timeouts
 )
 
+async def check_rate_limit(team: str):
+    key = f"team_rate:{team}"
+    count = await redis_client.incr(key) # redis initializes the key to 0 if it doesn't exist, then increments it
+    await redis_client.expire(key, REDIS_WINDOW, nx=True) # set the expiration time for the key only for first time it's created so every request doesnt restart timer
+    if count > REDIS_RATE_LIMIT:
+        wait = await redis_client.ttl(key)
+        raise HTTPException(429, f"{team} is over its limit", headers={"Retry-After": str(max(wait, 1))})
+    
 async def call_with_retry(fn, max_tries: int = 3, base_delay: float = 1.0):
     for attempt in range(max_tries):
         try:
@@ -164,6 +178,7 @@ async def stream_response_generator(stream, start_time):
 
 @app.post("/v1/chat")
 async def chat(req: ChatRequest):
+    await check_rate_limit(req.team) # raises error if over limit else continues to call provider and stuff as usual
     model = req.model or default_models.get(req.provider)
 
     if req.stream:
