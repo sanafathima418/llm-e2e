@@ -16,7 +16,7 @@ load_dotenv()
 app = FastAPI(title="LLM Gateway")
 
 default_models = {
-    "gemini": os.environ.get("GEMINI_MODEL"),
+    "gemini": os.environ["GEMINI_MODEL"],
     "ollama": os.getenv("OLLAMA_MODEL", "llama3.2:1b"),
     "fake": os.getenv("FAKE_MODEL", "fake-model")
 }
@@ -82,6 +82,7 @@ class CircuitBreaker:
         now = time.time()
         if not self.first_failure_time or now - self.first_failure_time > self.failure_window:
             self.first_failure_time = now
+            self.failures = 0
         self.failures += 1
 
         self.last_failure_time = now
@@ -131,6 +132,17 @@ async def call_provider(name, fn):
         breaker.record_success()
         raise e
 
+FALLBACK = "ollama"
+
+async def call_provider_fallback(name, model, fn):
+    try:
+        return name, await call_provider(name, lambda: fn(providers[name], model))
+    except (CircuitOpenError, *RETRYABLE):
+        if name == FALLBACK:
+            raise
+        else:
+            return FALLBACK, await call_provider(FALLBACK, lambda: fn(providers[FALLBACK], default_models[FALLBACK]))
+    
 async def stream_response_generator(stream, start_time):
     first = True
     try:
@@ -153,14 +165,14 @@ async def stream_response_generator(stream, start_time):
 @app.post("/v1/chat")
 async def chat(req: ChatRequest):
     model = req.model or default_models.get(req.provider)
-    provider = providers.get(req.provider)
 
     if req.stream:
         # Streaming response
         start = time.perf_counter()
-        response_stream = await call_provider(
+        name, response_stream = await call_provider_fallback(
             req.provider,
-            lambda: provider.chat.completions.create(
+            model,
+            lambda provider, model: provider.chat.completions.create(
                 model=model,
                 messages=[m.model_dump() for m in req.messages],
                 stream=True
@@ -172,16 +184,17 @@ async def chat(req: ChatRequest):
         )
     else:
         # Non-streaming response
-        response = await call_provider(
+        name, response = await call_provider_fallback(
             req.provider,
-            lambda: provider.chat.completions.create(
+            model,
+            lambda provider, model: provider.chat.completions.create(
                 model=model,
                 messages=[m.model_dump() for m in req.messages]
             )
         )
         return {
-            "provider": req.provider,
-            "model": model,
+            "provider": name,
+            "model": response.model,
             "content": response.choices[0].message.content,
             "usage": {
                 "input_tokens": response.usage.prompt_tokens,
