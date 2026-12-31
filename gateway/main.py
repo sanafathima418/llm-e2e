@@ -140,6 +140,14 @@ class CircuitBreaker:
             self.first_failure_time = None
             self.last_failure_time = None
 
+class ProviderKeyError(Exception):
+    """The gateway's own API key was rejected."""
+
+def is_provider_key_error(e: openai.APIStatusError) -> bool:
+    if e.status_code in (401, 403):
+        return True  
+    return e.status_code == 400 and "api_key" in e.response.text.lower()
+
 breakers = {name:CircuitBreaker(name) for name in providers}
 
 RETRYABLE = (
@@ -169,7 +177,7 @@ def generate_cache_key(req: ChatRequest, model: str) -> str:
     # Create a unique string based on team, model, and messages
     unique_string = json.dumps([req.provider, model, [m.dict() for m in req.messages]])
     # Generate a SHA256 hash of the unique string
-    return f"cache:{hashlib.sha256(unique_string.encode()).hexdigest()}"
+    return f"cache:{req.team}:{hashlib.sha256(unique_string.encode()).hexdigest()}"
 
 async def call_with_retry(fn, max_tries: int = 3, base_delay: float = 1.0):
     for attempt in range(max_tries):
@@ -196,6 +204,8 @@ async def call_provider(name, fn):
         raise e
     except openai.APIStatusError as e:
         breaker.record_success()
+        if is_provider_key_error(e):
+            raise ProviderKeyError(f"Provider {name} rejected the gateway's API key.")
         raise e
 
 FALLBACK = "ollama"
@@ -203,7 +213,7 @@ FALLBACK = "ollama"
 async def call_provider_fallback(name, model, fn):
     try:
         return name, await call_provider(name, lambda: fn(providers[name], model))
-    except (CircuitOpenError, *RETRYABLE):
+    except (CircuitOpenError, ProviderKeyError, *RETRYABLE):
         if name == FALLBACK:
             raise
         else:
