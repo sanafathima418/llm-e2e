@@ -53,6 +53,84 @@ class ChatRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
     provider: Literal["gemini", "ollama", "fake"] = "gemini"
 
+class CircuitOpenError(Exception):
+    """Raised when we skip a provider because its breaker is open."""
+
+class CircuitBreaker:
+    def __init__(self, name: str, max_failures: int = 5, failure_window: float = 60.0, reset_timeout: float = 30.0):
+        self.name = name
+        self.max_failures = max_failures
+        self.failure_window = failure_window
+        self.reset_timeout = reset_timeout
+        self.failures = 0
+        self.first_failure_time = None
+        self.last_failure_time = None
+        self.state = "closed"  # can be "closed", "open", or "half-open"
+
+    def allow_request(self) -> bool:
+        if self.state == "open":
+            if time.time() - self.last_failure_time >= self.reset_timeout:
+                self.state = "half-open"
+                return True
+            return False
+        elif self.state == "half-open":
+            return False
+        else:
+            return True
+
+    def record_failure(self):
+        now = time.time()
+        if not self.first_failure_time or now - self.first_failure_time > self.failure_window:
+            self.first_failure_time = now
+        self.failures += 1
+
+        self.last_failure_time = now
+
+        if self.state == "half-open" or self.failures >= self.max_failures:
+            self.state = "open"
+
+    def record_success(self):
+        if self.state == "half-open":
+            self.state = "closed"
+            self.failures = 0
+            self.first_failure_time = None
+            self.last_failure_time = None
+
+breakers = {name:CircuitBreaker(name) for name in providers}
+
+RETRYABLE = (
+    openai.RateLimitError,         # 429
+    openai.InternalServerError,    # 5xx
+    openai.APIConnectionError,     # network errors and timeouts
+)
+
+async def call_with_retry(fn, max_tries: int = 3, base_delay: float = 1.0):
+    for attempt in range(max_tries):
+        try:
+            return await fn()
+        except RETRYABLE as e:
+            if attempt == max_tries - 1:
+                raise
+            delay = base_delay * (2 ** attempt) + random.uniform(0, 0.5)  # Exponential backoff + jitter
+            print(f"Retrying after {delay} seconds due to error: {e}")
+            await asyncio.sleep(delay)
+
+async def call_provider(name, fn):
+    breaker = breakers[name]
+
+    if not breaker.allow_request():
+        raise CircuitOpenError(f"Circuit breaker for {name} is open.")
+    try:
+        result = await call_with_retry(fn)
+        breaker.record_success()
+        return result
+    except RETRYABLE as e:
+        breaker.record_failure()
+        raise e
+    except openai.APIStatusError as e:
+        breaker.record_success()
+        raise e
+
 async def stream_response_generator(stream, start_time):
     first = True
     try:
@@ -72,23 +150,6 @@ async def stream_response_generator(stream, start_time):
     finally:
         await stream.close()
 
-RETRYABLE = (
-    openai.RateLimitError,         # 429
-    openai.InternalServerError,    # 5xx
-    openai.APIConnectionError,     # network errors and timeouts
-)
-
-async def call_with_retry(fn, max_tries: int = 3, base_delay: float = 1.0):
-    for attempt in range(max_tries):
-        try:
-            return await fn()
-        except RETRYABLE as e:
-            if attempt == max_tries - 1:
-                raise
-            delay = base_delay * (2 ** attempt) + random.uniform(0, 0.5)  # Exponential backoff + jitter
-            print(f"Retrying after {delay} seconds due to error: {e}")
-            await asyncio.sleep(delay)
-
 @app.post("/v1/chat")
 async def chat(req: ChatRequest):
     model = req.model or default_models.get(req.provider)
@@ -97,7 +158,8 @@ async def chat(req: ChatRequest):
     if req.stream:
         # Streaming response
         start = time.perf_counter()
-        response_stream = await call_with_retry(
+        response_stream = await call_provider(
+            req.provider,
             lambda: provider.chat.completions.create(
                 model=model,
                 messages=[m.model_dump() for m in req.messages],
@@ -110,7 +172,8 @@ async def chat(req: ChatRequest):
         )
     else:
         # Non-streaming response
-        response = await call_with_retry(
+        response = await call_provider(
+            req.provider,
             lambda: provider.chat.completions.create(
                 model=model,
                 messages=[m.model_dump() for m in req.messages]
