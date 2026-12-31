@@ -4,9 +4,10 @@ import json
 import random
 import time
 import openai
-from typing import Literal
+import hashlib
 import redis.asyncio as redis
 
+from typing import Literal
 from fastapi import HTTPException
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -26,6 +27,8 @@ redis_client = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
 # Token Bucket configuration
 REDIS_BUCKET_SIZE = 10 # most tokens a team can have at once
 REDIS_REFILL_RATE = 10/60 # tokens added per min
+
+CACHE_TTL = 60 * 60  # 1 hr
 
 # Lua script for token bucket rate limiting
 TOKEN_BUCKET = redis_client.register_script("""
@@ -161,6 +164,13 @@ async def check_rate_limit(team: str):
     if wait > 0:
         raise HTTPException(429, f"{team} is over its limit", headers={"Retry-After": str(max(wait, 1))})
 
+# Cache return if same request made by same team within 1 hr. Cache key is hash of team + model + messages.
+def generate_cache_key(req: ChatRequest, model: str) -> str:
+    # Create a unique string based on team, model, and messages
+    unique_string = json.dumps([req.provider, model, [m.dict() for m in req.messages]])
+    # Generate a SHA256 hash of the unique string
+    return f"cache:{hashlib.sha256(unique_string.encode()).hexdigest()}"
+
 async def call_with_retry(fn, max_tries: int = 3, base_delay: float = 1.0):
     for attempt in range(max_tries):
         try:
@@ -240,7 +250,12 @@ async def chat(req: ChatRequest):
             media_type="text/event-stream"
         )
     else:
-        # Non-streaming response
+        # Non-streaming response with caching
+        key = generate_cache_key(req, model)
+        saved_response = await redis_client.get(key)
+        if saved_response:
+            return {**json.loads(saved_response), "cached": True}
+
         name, response = await call_provider_fallback(
             req.provider,
             model,
@@ -249,7 +264,7 @@ async def chat(req: ChatRequest):
                 messages=[m.model_dump() for m in req.messages]
             )
         )
-        return {
+        result ={
             "provider": name,
             "model": response.model,
             "content": response.choices[0].message.content,
@@ -258,3 +273,6 @@ async def chat(req: ChatRequest):
                 "output_tokens": response.usage.completion_tokens,
             }
         }
+        if name == req.provider: # If the provider used is the same as requested, cache the result and ignore the fallback provider's result. This ensures that we only cache results from the requested provider.
+            await redis_client.set(key, json.dumps(result), ex=CACHE_TTL)
+        return {**result, "cached": False}
