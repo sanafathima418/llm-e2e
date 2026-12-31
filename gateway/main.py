@@ -146,7 +146,7 @@ class ProviderKeyError(Exception):
 def is_provider_key_error(e: openai.APIStatusError) -> bool:
     if e.status_code in (401, 403):
         return True  
-    return e.status_code == 400 and "api_key" in e.response.text.lower()
+    return e.status_code == 400 and "api key" in e.response.text.lower()
 
 breakers = {name:CircuitBreaker(name) for name in providers}
 
@@ -205,6 +205,7 @@ async def call_provider(name, fn):
     except openai.APIStatusError as e:
         breaker.record_success()
         if is_provider_key_error(e):
+            print(f"!!! {name} REJECTED OUR API KEY. Check .env !!!")
             raise ProviderKeyError(f"Provider {name} rejected the gateway's API key.")
         raise e
 
